@@ -27,6 +27,9 @@ workset_suffix_map = {
     BuiltInCategory.OST_Windows: "Doors and Openings",
     BuiltInCategory.OST_ElectricalFixtures: "Small Power",
     BuiltInCategory.OST_Floors: "Floors",
+    BuiltInCategory.OST_Stairs: "Stairs, Ramps, Railings",
+    BuiltInCategory.OST_Ramps: "Stairs, Ramps, Railings",
+    BuiltInCategory.OST_StairsRailing: "Stairs, Ramps, Railings",
     BuiltInCategory.OST_Furniture: "Furniture + Equipment",
     BuiltInCategory.OST_LightingFixtures: "Furniture + Equipment", #padrão
     BuiltInCategory.OST_Casework: "Joinery",  # padrão
@@ -34,6 +37,7 @@ workset_suffix_map = {
     BuiltInCategory.OST_Grids: "Shared Levels + Grids",
     BuiltInCategory.OST_Rooms: "Rooms&Areas",
     BuiltInCategory.OST_Areas: "Rooms&Areas",
+    BuiltInCategory.OST_ShaftOpening: "Rooms&Areas",
     BuiltInCategory.OST_RoomSeparationLines: "Rooms&Areas",
     BuiltInCategory.OST_CLines: "Groups (temp)",
     BuiltInCategory.OST_IOSModelGroups: "Groups (temp)",
@@ -84,6 +88,7 @@ t = Transaction(doc, "Move elements to correct workset")
 t.Start()
 
 count = 0
+skipped_owned = 0
 try:
     for cat, default_ws in target_worksets.items():
         try:
@@ -96,6 +101,10 @@ try:
             if not el.IsValidObject:
                 continue
             if el.Category.Id != cat_id:
+                continue
+            status = WorksharingUtils.GetCheckoutStatus(doc, el.Id)
+            if status == CheckoutStatus.OwnedByOtherUser:
+                skipped_owned += 1
                 continue
 
             param = el.get_Parameter(BuiltInParameter.ELEM_PARTITION_PARAM)
@@ -128,17 +137,25 @@ try:
 
                 # Só altera se estiver no workset errado
                 if el.WorksetId != target_ws.Id:
-                    param.Set(target_ws.Id.IntegerValue)
-                    count += 1
+                    if param.Set(target_ws.Id.IntegerValue):
+                        count += 1
 
-    t.Commit()
+    commit_status = t.Commit()
+
+    if commit_status != TransactionStatus.Committed:
+        TaskDialog.Show("Error", "Transaction was not committed.")
+        sys.exit()
 
     msg = "{} elements were assigned to their respective worksets.".format(count)
     if missing_worksets:
         msg += "\n\nThe following workset suffixes were not matched:\n- " + "\n- ".join(missing_worksets)
+    if skipped_owned:
+        msg += "\n\n{} elements were skipped because they are owned by another user.".format(skipped_owned)
 
     TaskDialog.Show("Result", msg)
 
 except Exception as e:
-    t.RollBack()
+    if t.GetStatus() == TransactionStatus.Started:
+        t.RollBack()
+
     TaskDialog.Show("Error", "An error occurred: {}".format(str(e)))

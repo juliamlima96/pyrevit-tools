@@ -1,10 +1,9 @@
-title:
-    Manual
-  
-    Workset Change
-
-tooltip: 
-    Changes Worksets manually
-
-author:
-    JuliaMoraes
+title: "Assign\nWorksets"
+tooltip: >-
+  Lists every category of the model with its elements and current worksets,
+  and lets you state which workset each category goes to. Run moves all the
+  elements of those categories to the chosen worksets. The category ->
+  workset table is saved in mapping.yaml for the next run, and can be
+  exported to a .json file that other people import, so everyone uses the
+  same settings.
+author: BIM+A.

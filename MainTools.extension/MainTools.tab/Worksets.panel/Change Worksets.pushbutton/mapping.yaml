@@ -1,0 +1,38 @@
+<Room Separation>: INT- Rooms&Areas
+Structural Columns: ARC- Floors
+Views: ARC- Shared Levels + Grids
+Elevations: Shared Views, Levels, Grids
+Specialty Equipment: ARC- Furniture + Equipment
+Reference Planes: ARC- Shared Levels + Grids
+HVAC Zones: +Revit Links-ST
+Plumbing Fixtures: ARC- Plumbing Fixture
+Ceilings: ARC- Ceilings
+Rooms: INT- Rooms&Areas
+Areas: INT- Rooms&Areas
+Roofs: ARC- Floors
+Property Lines: INT- Rooms&Areas
+Walls - Finishes: ID- Wall FInishes
+Plumbing Equipment: ARC- Plumbing Fixture
+Doors: ARC- Doors and Openings
+Walls - Partitions: ARC- Partitions
+Mass: ARC- Placeholder
+RVT Links: +Revit Links-ST
+Casework: ARC- Joinery
+Parking: ARC- Floors
+Lines: INT- Rooms&Areas
+Legend Components: Shared Views, Levels, Grids
+Electrical Equipment: ID - FFE
+Windows: ARC- Doors and Openings
+Stairs: ARC- Floors
+Railings: ARC- Stairs, Ramps, Railings
+Furniture: ARC- Furniture + Equipment
+<Area Boundary>: INT- Rooms&Areas
+Shaft Openings: Link-Cad_LS
+Generic Models: ARC- Furniture + Equipment
+Levels: ARC- Shared Levels + Grids
+Ramps: ARC- Stairs, Ramps, Railings
+Grids: Shared Views, Levels, Grids
+Walls: ARC- Partitions
+Floors: ARC- Floors
+Structural Framing: ARC- Floors
+Scope Boxes: ARC- Shared Levels + Grids

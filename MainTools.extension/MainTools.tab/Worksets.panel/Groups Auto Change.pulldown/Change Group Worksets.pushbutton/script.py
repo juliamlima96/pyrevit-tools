@@ -25,6 +25,7 @@ group_suffix_map = {
     "Placeholder": "Placeholder-ID",
     "Plumbing": "Plumbing Fixture",
     "Finishes": "Finishes"
+    #
 }
 
 
