@@ -11,7 +11,7 @@ clr.AddReference("RevitAPI")
 from Autodesk.Revit.DB import (
     FilteredElementCollector, BuiltInCategory, Dimension, View, ViewSheet, ViewType,
     ElementId, Transaction, IFailuresPreprocessor, FailureSeverity,
-    FailureProcessingResult)
+    FailureProcessingResult, DocumentValidation)
 from System.Collections.Generic import List
 
 from pyrevit import forms, script
@@ -113,15 +113,27 @@ t.Start()
 try:
     for v in views:
         n_align = n_dim = n_eq = n_pin = 0
+        kept = {}
         try:
             # 1. alignment locks
-            ids = constraints_by_view.get(v.Id.IntegerValue, [])
-            if ids:
-                col = List[ElementId]()
-                for i in ids:
-                    col.Add(i)
-                doc.Delete(col)
-                n_align = len(ids)
+            # one by one: deleting one lock can already delete another
+            for i in constraints_by_view.get(v.Id.IntegerValue, []):
+                el = doc.GetElement(i)
+                if el is None:
+                    continue
+                if el.GroupId != ElementId.InvalidElementId:
+                    reason = "inside a detail group (ungroup first)"
+                elif not DocumentValidation.CanDeleteElement(doc, i):
+                    reason = "protected by Revit"
+                else:
+                    reason = None
+                    try:
+                        doc.Delete(i)
+                        n_align += 1
+                    except Exception:
+                        reason = "protected by Revit"
+                if reason:
+                    kept[reason] = kept.get(reason, 0) + 1
 
             # 2. dimension locks (+ EQ)
             for d in FilteredElementCollector(doc, v.Id).OfClass(Dimension):
@@ -141,7 +153,9 @@ try:
                     except Exception:
                         pass
 
-            rows.append([v.Name, n_align, n_dim, n_eq if remove_eq else "-", n_pin if unpin else "-"])
+            kept_txt = ", ".join("{} {}".format(n, r) for r, n in kept.items()) or "-"
+            rows.append([v.Name, n_align, n_dim, n_eq if remove_eq else "-",
+                         n_pin if unpin else "-", kept_txt])
         except Exception as ex:
             errors.append([v.Name, str(ex)])
     t.Commit()
@@ -153,9 +167,11 @@ except Exception as ex:
 # =====================================================================
 # 3. Report
 # =====================================================================
-if len(views) == 1 and not errors:
+if len(views) == 1 and rows and not errors:
     r = rows[0]
     msg = "Done!\n\nAlignment locks removed: {}\nDimension locks removed: {}".format(r[1], r[2])
+    if r[5] != "-":
+        msg += "\nLocks kept: {}".format(r[5])
     if remove_eq:
         msg += "\nEQ removed: {}".format(r[3])
     if unpin:
@@ -163,8 +179,10 @@ if len(views) == 1 and not errors:
     forms.alert(msg, title="Unconstrain View")
 else:
     output.print_md("## Unconstrain View")
-    output.print_table(rows, columns=["View", "Alignment locks removed",
-                                      "Dimension locks removed", "EQ removed", "Unpinned"])
+    if rows:
+        output.print_table(rows, columns=["View", "Alignment locks removed",
+                                          "Dimension locks removed", "EQ removed", "Unpinned",
+                                          "Locks kept (can't be removed)"])
     if errors:
         output.print_md("### Errors")
         output.print_table(errors, columns=["View", "Error"])

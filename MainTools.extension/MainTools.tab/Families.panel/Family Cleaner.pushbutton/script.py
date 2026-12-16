@@ -335,3 +335,29 @@ try:
 except Exception as e:
     t.RollBack()
     print("ERROR: {}".format(e))
+
+#==================================================
+#CHANGE UNITS
+#==================================================
+units = doc.GetUnits()
+
+format_options_length = units.GetFormatOptions(SpecTypeId.Length)
+format_options_distance = units.GetFormatOptions(SpecTypeId.Distance)
+
+format_options_length.SetUnitTypeId(UnitTypeId.Millimeters)
+format_options_distance.SetUnitTypeId(UnitTypeId.Millimeters)
+
+units.SetFormatOptions(SpecTypeId.Length, format_options_length)
+units.SetFormatOptions(SpecTypeId.Distance, format_options_distance)
+
+t = Transaction(doc, "Change Units")
+t.Start()
+try:
+    doc.SetUnits(units)
+    t.Commit()
+except Exception as e:
+    t.RollBack()
+    print("ERROR: {}".format(e))
+
+print("---- UNITS ----")
+print("Units changed to Millimeters")

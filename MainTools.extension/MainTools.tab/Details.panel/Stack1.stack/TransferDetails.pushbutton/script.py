@@ -6,6 +6,7 @@ __title__ = "Transfer\nDrafting Views"
 __author__ = "BIM+A"
 
 import os
+import re
 import time
 import clr
 clr.AddReference("RevitAPI")
@@ -19,7 +20,7 @@ from Autodesk.Revit.DB import (
     Transform, CopyPasteOptions, IDuplicateTypeNamesHandler, DuplicateTypeAction,
     Transaction, TransactionGroup, TransactionStatus, IFailuresPreprocessor,
     FailureSeverity, FailureProcessingResult, FailureResolutionType, Dimension,
-    IndependentTag, SubTransaction)
+    IndependentTag, SubTransaction, FamilyInstance, DocumentValidation, Family)
 from System.Collections.Generic import List
 from System.Windows import Visibility, FontWeights
 from System.Windows.Controls import TreeViewItem, CheckBox
@@ -36,7 +37,7 @@ NO_VALUE = "(no value)"
 
 # categories never copied:
 # - sketch lines come with their host element
-# - "Constraints" = the hidden alignment locks (padlocks); skipping them = unlocked copy
+# - "Constraints" = the hidden alignment locks (padlocks)
 SKIP_CATEGORIES = set([int(BuiltInCategory.OST_SketchLines),
                        int(BuiltInCategory.OST_Constraints)])
 
@@ -261,6 +262,14 @@ class UseDestinationTypes(IDuplicateTypeNamesHandler):
         return DuplicateTypeAction.UseDestinationTypes
 
 
+class HideWarnings(IFailuresPreprocessor):
+    def PreprocessFailures(self, fa):
+        for f in fa.GetFailureMessages():
+            if f.GetSeverity() == FailureSeverity.Warning:
+                fa.DeleteWarning(f)
+        return FailureProcessingResult.Continue
+
+
 class FailureCollector(IFailuresPreprocessor):
     """Hides warnings. Errors with an automatic fix (e.g. constraints not satisfied,
     invalid dimension references) are fixed and logged. Errors without a fix roll
@@ -305,6 +314,55 @@ def summarize(messages):
         if seen[m] == 1:
             out.append(m)
     return "; ".join(m if seen[m] == 1 else "{} (x{})".format(m, seen[m]) for m in out)
+
+
+# ---------------------------------------------------------------------
+# Temporary unlock of the SOURCE view (same as "Unconstrain View"),
+# done BEFORE copying and rolled back afterwards: the source file is not changed.
+# Unlocking after the copy is too late: Revit already solves the locks while
+# pasting, which stretches/moves elements in the new project.
+# ---------------------------------------------------------------------
+def unlock_source_view(view, constraints_by_view):
+    """Must run inside an open TransactionGroup on src (rolled back later).
+    Returns (alignment locks removed, dimension locks removed)."""
+    n_align = n_dim = 0
+    t = Transaction(src, "Temp unlock (rolled back)")
+    fho = t.GetFailureHandlingOptions()
+    fho.SetFailuresPreprocessor(HideWarnings())
+    t.SetFailureHandlingOptions(fho)
+    t.Start()
+    try:
+        for i in constraints_by_view.get(view.Id.IntegerValue, []):
+            el = src.GetElement(i)
+            if el is None or el.GroupId != ElementId.InvalidElementId:
+                continue
+            if not DocumentValidation.CanDeleteElement(src, i):
+                continue
+            try:
+                src.Delete(i)
+                n_align += 1
+            except Exception:
+                pass
+        for d in FilteredElementCollector(src, view.Id).OfClass(Dimension):
+            if d.Category is None or d.Category.Id.IntegerValue == int(BuiltInCategory.OST_Constraints):
+                continue
+            try:
+                if d.NumberOfSegments > 1:
+                    for seg in d.Segments:
+                        if seg.IsLocked:
+                            seg.IsLocked = False
+                            n_dim += 1
+                elif d.IsLocked:
+                    d.IsLocked = False
+                    n_dim += 1
+            except Exception:
+                pass
+        t.Commit()
+    except Exception:
+        if t.HasStarted() and not t.HasEnded():
+            t.RollBack()
+        raise
+    return n_align, n_dim
 
 
 def try_copy(sv, idlist, nv):
@@ -458,8 +516,35 @@ def ids_to_copy(doc, view):
             continue
         if e.GroupId != ElementId.InvalidElementId:
             continue   # group members come with their detail group
+        if isinstance(e, FamilyInstance) and e.SuperComponent is not None:
+            continue   # nested shared families come with their parent family
         ids.Add(e.Id)
     return ids, marks
+
+
+def family_names_in_view(doc, view):
+    names = set()
+    for e in FilteredElementCollector(doc, view.Id).OfClass(FamilyInstance):
+        try:
+            names.add(e.Symbol.FamilyName)
+        except Exception:
+            pass
+    return names
+
+
+def renamed_families(src_names, dest_names):
+    """Families that arrived with another name, e.g. DET_Concrete -> DET_Concrete1.
+    Happens when the destination already has a DIFFERENT family with the same name."""
+    out = []
+    for n in sorted(dest_names - src_names):
+        base = re.sub(r"[\s_\-]*\d+$", "", n)
+        match = [s for s in src_names if s == base or re.sub(r"[\s_\-]*\d+$", "", s) == base]
+        if match:
+            out.append(u"family '{}' arrived as '{}' (destination already has a different "
+                       u"version - reload the library family and check)".format(match[0], n))
+        else:
+            out.append(u"family '{}' is new and not in the source view - check".format(n))
+    return out
 
 
 def transfer(views):
@@ -482,7 +567,13 @@ def transfer(views):
         else:
             used_names.add(v.Name)
 
-    copied, renamed, errors, partial = [], [], [], []
+    # alignment locks of the source, per view (ids stay valid: every unlock is rolled back)
+    constraints_by_view = {}
+    for c in FilteredElementCollector(src).OfCategory(BuiltInCategory.OST_Constraints) \
+            .WhereElementIsNotElementType():
+        constraints_by_view.setdefault(c.OwnerViewId.IntegerValue, []).append(c.Id)
+
+    copied, renamed, errors, review = [], [], [], []
     suspects = set()   # types that failed in earlier views (shared by all views)
     total = len(views)
 
@@ -495,6 +586,15 @@ def transfer(views):
                 errors.append((sv.Name, "Cancelled by user"))
                 continue
             pb.update_progress(i, total)
+
+            # 1) unlock the SOURCE view temporarily (rolled back in 'finally')
+            src_tg = TransactionGroup(src, "Transfer Drafting Views - temp unlock")
+            src_tg.Start()
+            src_unlock = None
+            try:
+                src_unlock = unlock_source_view(sv, constraints_by_view)
+            except Exception as ex:
+                src_unlock = ex
 
             fc = FailureCollector()
             t = Transaction(dest, "Transfer view: " + sv.Name)
@@ -539,14 +639,15 @@ def transfer(views):
                 set_param_text(nv, P_GROUP, param_text(sv, P_GROUP))
                 set_param_text(nv, P_SUB, param_text(sv, P_SUB))
 
-                # 2D content (families/types are loaded automatically;
-                # same-name types always use the destination version)
+                # 2) 2D content of the (now unlocked) source view
+                #    (families/types are loaded automatically;
+                #    same-name types always use the destination version)
                 ids, marks = ids_to_copy(src, sv)
                 unlocked = 0
                 missing = []
                 if ids.Count:
                     new_ids, missing = copy_with_fallback(sv, ids, nv, suspects)
-                    # unlock locked dimensions in the copy
+                    # safety net: unlock any dimension that still came locked
                     for nid in new_ids:
                         d = dest.GetElement(nid)
                         if isinstance(d, Dimension):
@@ -562,23 +663,44 @@ def transfer(views):
                     errors.append((sv.Name, summarize(fc.errors) or "Transaction rolled back"))
                     continue
                 used_names.add(final)
-                notes = []
+                notes = []     # information only
+                issues = []    # anything here sends the view to NEEDS REVIEW
+                if isinstance(src_unlock, tuple):
+                    if src_unlock[0] or src_unlock[1]:
+                        notes.append("unlocked before copy: {} alignment, {} dimension lock(s)"
+                                     .format(src_unlock[0], src_unlock[1]))
+                elif src_unlock is not None:
+                    issues.append(u"source could not be unlocked ({}) - copied WITH locks, "
+                                  u"check for stretched elements".format(src_unlock))
                 if missing:
-                    partial.append((final, u"; ".join(missing)))
-                if unlocked:
-                    notes.append("{} locked dimension(s) unlocked".format(unlocked))
+                    issues.append(u"NOT copied: " + u"; ".join(missing))
                 if fc.fixed:
-                    notes.append("Auto-fixed: " + summarize(fc.fixed))
-                copied.append((final, ids.Count, marks or "-", "; ".join(notes) or "-"))
+                    issues.append(u"Revit auto-fixed (elements may have moved or dimensions "
+                                  u"been deleted): " + summarize(fc.fixed))
+                if unlocked:
+                    issues.append("{} dimension(s) still came locked and were unlocked after "
+                                  "the copy - check positions".format(unlocked))
+                issues += renamed_families(family_names_in_view(src, sv),
+                                           family_names_in_view(dest, nv))
+                if issues:
+                    review.append((nv.Id, final, issues))
+                copied.append((final, ids.Count, marks or "-",
+                               "NEEDS REVIEW" if issues else "OK", "; ".join(notes) or "-"))
                 if final != sv.Name:
                     renamed.append((sv.Name, final))
             except Exception as ex:
                 if t.HasStarted() and not t.HasEnded():
                     t.RollBack()
                 errors.append((sv.Name, str(ex)))
+            finally:
+                # 3) undo the temporary unlock: the source file stays exactly as it was
+                try:
+                    src_tg.RollBack()
+                except Exception:
+                    pass
         pb.update_progress(total, total)
     tg.Assimilate()
-    return copied, renamed, errors, partial
+    return copied, renamed, errors, review
 
 
 # =====================================================================
@@ -597,7 +719,7 @@ if not selection:
     script.exit()
 
 t0 = time.time()
-copied, renamed, errors, partial = transfer(selection)
+copied, renamed, errors, review = transfer(selection)
 elapsed = time.time() - t0
 
 
@@ -606,11 +728,25 @@ elapsed = time.time() - t0
 # =====================================================================
 output.print_md("## Transfer Drafting Views")
 output.print_md("**Source:** {}  \n**Destination:** {}".format(src_title, dest.Title))
-output.print_md("**Copied:** {}  |  **Renamed with suffix:** {}  |  **Copied with missing elements:** {}  |  **Errors:** {}".format(
-    len(copied), len(renamed), len(partial), len(errors)))
+output.print_md("**Copied:** {}  |  **OK:** {}  |  **NEEDS REVIEW:** {}  |  **Renamed with suffix:** {}  |  **Errors (not copied):** {}".format(
+    len(copied), len(copied) - len(review), len(review), len(renamed), len(errors)))
 output.print_md("**Copy time:** {:.0f} s  ({:.1f} s per view)  |  **Callouts / view marks skipped:** {}".format(
     elapsed, elapsed / max(len(copied) + len(errors), 1),
     sum(c[2] for c in copied if c[2] != "-")))
+
+if review:
+    output.print_md("### NEEDS REVIEW ({})".format(len(review)))
+    print("These views were copied, but something was not 100%. "
+          "Click the name to open the view:")
+    for vid, name, issues in review:
+        output.print_md("---")
+        print(output.linkify(vid, name))
+        for it in issues:
+            output.print_md(u"- {}".format(it))
+
+if errors:
+    output.print_md("### Errors - NOT copied ({})".format(len(errors)))
+    output.print_table([[a, b] for a, b in errors], columns=["View", "Error"])
 
 if renamed:
     output.print_md("### Renamed")
@@ -618,17 +754,7 @@ if renamed:
           "with the same name already exists:")
     output.print_table([[a, b] for a, b in renamed], columns=["Original name", "New name"])
 
-if partial:
-    output.print_md("### Copied with missing elements")
-    print("These views were copied, but some elements could not be copied. "
-          "Check them and add the missing elements manually:")
-    output.print_table([[a, b] for a, b in partial], columns=["View", "Elements NOT copied"])
-
-if errors:
-    output.print_md("### Errors")
-    output.print_table([[a, b] for a, b in errors], columns=["View", "Error"])
-
 if copied:
-    output.print_md("### Copied views")
+    output.print_md("### All copied views")
     output.print_table([list(c) for c in copied],
-                       columns=["View", "Elements copied", "Callouts skipped", "Notes"])
+                       columns=["View", "Elements copied", "Callouts skipped", "Status", "Notes"])
